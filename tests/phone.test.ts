@@ -2,6 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach, expect, test, vi } from "vitest";
+import { buildApp } from "../src/server/app.js";
+import { createWorker } from "../src/server/delivery-worker.js";
+import { openStore, type Booking } from "../src/server/store.js";
 import { buildPhone } from "../src/phone/app.js";
 import { openInbox } from "../src/phone/inbox.js";
 import { writeAtomic } from "../src/shared/atomic-file.js";
@@ -105,4 +108,52 @@ test("offline closes the connection without storing or acknowledging", async () 
   expect(await inbox()).toEqual([]);
   expect(write).not.toHaveBeenCalled();
   expect(ack).not.toHaveBeenCalled();
+});
+
+test("three ACK endpoint failures trigger redelivery but only one inbox write", async () => {
+  const persist = vi.fn(writeAtomic);
+  const store = await openStore(path + ".bookings", () => "A2B34", persist);
+  const server = buildApp(store);
+  let time = 0;
+  let ackResponse: Promise<number> | undefined;
+
+  /** Route each phone ACK through the server endpoint and capture its response. */
+  async function postAck(id: string) {
+    const response = await server.inject({ method: "POST", url: `/deliveries/${id}/ack` });
+    return response.statusCode;
+  }
+
+  /** Forward each worker attempt to the phone with the persisted delivery ID. */
+  async function send(booking: Booking) {
+    await phone.inject({
+      method: "POST",
+      url: "/webhook",
+      payload: { ...message, deliveryId: booking.delivery.id },
+    });
+  }
+
+  ack.mockImplementation(async id => {
+    ackResponse = postAck(id);
+    await ackResponse;
+  });
+  const worker = createWorker(store, { send, now: () => time, random: () => 0.5 });
+
+  try {
+    await store.create(message.confirmation.reservationId, message.to);
+    const id = store.pending()[0].delivery.id;
+    for (const status of [503, 503, 503, 204]) {
+      if (status === 503) persist.mockRejectedValueOnce(new Error("Disk full"));
+      ackResponse = undefined;
+      await worker.tick();
+      expect(await ackResponse).toBe(status);
+      expect(store.byDelivery(id)?.delivery.status).toBe(status === 503 ? "PENDING" : "ACKED");
+      expect(await inbox()).toEqual([{ ...message, deliveryId: id }]);
+      time += 60000;
+    }
+    await worker.tick();
+    expect(ack).toHaveBeenCalledTimes(4);
+    expect(write).toHaveBeenCalledTimes(1);
+  } finally {
+    await server.close();
+  }
 });
