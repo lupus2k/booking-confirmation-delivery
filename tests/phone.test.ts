@@ -15,6 +15,8 @@ const message = {
   confirmation: { confirmationCode: "A2B34", reservationId: "R123" },
 };
 const ack = vi.fn<(id: string) => Promise<void>>();
+const random = vi.fn<() => number>();
+const delay = vi.fn<(ms: number) => Promise<void>>();
 const write = vi.fn(writeAtomic);
 let phone: ReturnType<typeof buildPhone>;
 let path: string;
@@ -24,8 +26,10 @@ beforeEach(async () => {
   const dir = await mkdtemp(join(tmpdir(), "phone-"));
   path = join(dir, "inbox.json");
   ack.mockReset().mockResolvedValue(undefined);
+  random.mockReset().mockReturnValue(0.5);
+  delay.mockReset().mockResolvedValue(undefined);
   write.mockReset();
-  phone = buildPhone(await openInbox(path, write), ack);
+  phone = buildPhone(await openInbox(path, write), ack, { random, delay });
   return async () => {
     await phone.close();
     await rm(dir, { recursive: true });
@@ -43,9 +47,10 @@ async function inbox() {
 }
 
 /** Select a phone mode for subsequent deliveries. */
-async function control(mode: string) {
-  const response = await phone.inject({ method: "POST", url: "/control", payload: { mode } });
-  expect(response.statusCode).toBe(204);
+async function control(mode: string, options = {}, expected = 204) {
+  const payload = { mode, ...options };
+  const response = await phone.inject({ method: "POST", url: "/control", payload });
+  expect(response.statusCode).toBe(expected);
 }
 
 test("a lost ACK is sent again only on redelivery", async () => {
@@ -68,7 +73,7 @@ test("simultaneous duplicates produce one write and two ACKs", async () => {
 test("a restarted phone remembers the delivery and acknowledges it again", async () => {
   expect(await deliver()).toBe(202);
   await phone.close();
-  phone = buildPhone(await openInbox(path, write), ack);
+  phone = buildPhone(await openInbox(path, write), ack, { random, delay });
   expect(await inbox()).toEqual([message]);
   expect(await deliver()).toBe(202);
   expect(await inbox()).toEqual([message]);
@@ -157,4 +162,40 @@ test("three ACK endpoint failures trigger redelivery but only one inbox write", 
   } finally {
     await server.close();
   }
+});
+
+test("latency, probabilistic loss and duplicate ACKs work together", async () => {
+  await control("online", { latencyMs: 500, ackLossProbability: 0.3, duplicateAck: true });
+  random.mockReturnValueOnce(0.29).mockReturnValueOnce(0.3);
+  expect(await deliver()).toBe(202);
+  expect(delay).toHaveBeenCalledExactlyOnceWith(500);
+  expect(delay.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]);
+  expect(ack).not.toHaveBeenCalled();
+  expect(await deliver()).toBe(202);
+  expect(delay).toHaveBeenCalledTimes(2);
+  expect(ack.mock.calls).toEqual([[message.deliveryId], [message.deliveryId]]);
+  expect(await inbox()).toEqual([message]);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+test("online alone clears all faults and restores one ACK per receipt", async () => {
+  await control("online", { latencyMs: 100, ackLossProbability: 1, duplicateAck: true });
+  await deliver();
+  expect(ack).not.toHaveBeenCalled();
+  await control("online");
+  await deliver();
+  expect(ack).toHaveBeenCalledTimes(1);
+  expect(delay).toHaveBeenCalledTimes(1);
+});
+
+test("invalid settings leave the previous controls unchanged", async () => {
+  await control("drop-ack");
+  for (const options of [
+    { ackLossProbability: -0.1 }, { ackLossProbability: 1.01 }, { ackLossProbability: "0.5" },
+    { latencyMs: -1 }, { latencyMs: 1.5 }, { duplicateAck: "false" }, { unknown: true },
+  ]) {
+    await control("online", options, 400);
+  }
+  await deliver();
+  expect(ack).not.toHaveBeenCalled();
 });

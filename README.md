@@ -72,7 +72,19 @@ Send a JSON body to `POST /control` to select a mode for subsequent webhooks.
 | `{"mode":"offline"}` | Close the webhook connection without saving or acknowledging. |
 | `{"mode":"drop-ack"}` | Save once and return 202 without sending an ACK. |
 
-The phone makes one ACK attempt per accepted online webhook. The server owns retries, so there is only one retry schedule.
+By default the phone sends one ACK per accepted online webhook. The server owns the retry schedule. To simulate a slow phone, lost ACKs and duplicate ACKs together, run this command before creating a new booking.
+
+```sh
+curl -i http://127.0.0.1:3001/control \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"online","latencyMs":500,"ackLossProbability":0.3,"duplicateAck":true}'
+```
+
+- `latencyMs` delays each webhook before the inbox check, including redeliveries. Use a nonnegative integer in milliseconds. Offline mode disconnects immediately.
+- `ackLossProbability` ranges from 0 to 1. In online mode the phone draws once per receipt after persistence. With the example settings, about 30% of receipts produce no ACK.
+- `duplicateAck` sends two copies of each surviving ACK with the same delivery ID. The server persists the first ACK only. In drop-ack mode the phone suppresses both copies.
+
+Each valid request replaces the previous settings for future webhooks and returns 204. Invalid settings return 400 without changing the active configuration. Send `{"mode":"online"}` or restart the phone to reset latency and loss to zero and disable duplicate ACKs.
 
 ## Graceful server shutdown
 

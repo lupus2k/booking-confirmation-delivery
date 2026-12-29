@@ -162,3 +162,15 @@ test("shutdown forces a nonzero exit when an accepted request stalls", async () 
   expect(await exited).toEqual([1, null]);
   req.destroy();
 });
+
+test("a delayed phone recovers from total ACK loss with duplicate ACKs", async () => {
+  await post(phoneUrl + "/control", { mode: "online", latencyMs: 25, ackLossProbability: 1 }, 204);
+  await post(serverUrl + "/bookings", reservation, 201);
+  await vi.waitFor(async () => {
+    const metrics = await (await fetch(phoneUrl + "/metrics")).json();
+    expect(metrics.duplicatesPrevented).toBeGreaterThan(0);
+  }, wait);
+  expect((await booking()).delivery.status).toBe("PENDING");
+  await post(phoneUrl + "/control", { mode: "online", duplicateAck: true }, 204);
+  await deliveredOnce();
+});
