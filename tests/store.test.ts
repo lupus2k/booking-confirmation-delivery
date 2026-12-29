@@ -86,3 +86,15 @@ test.each(["{", '{"version":2,"bookings":[]}', '{"version":1,"bookings":[{}]}'])
     expect(await readFile(path, "utf8")).toBe(contents);
   }
 );
+
+test("reopening the store restores delivery totals but resets commit timing", async () => {
+  const store = await openStore(path);
+  await store.create("R1", guest);
+  await store.create("R2", guest);
+  await store.acknowledge(store.pending()[0].delivery.id);
+  const restored = await openStore(path);
+  expect(restored.metrics()).toEqual({
+    totalBookings: 2, confirmed: 1, pending: 1, pendingPercent: 50, confirmedPercent: 50,
+    queuedMutations: 0, averageCommitMs: null,
+  });
+});

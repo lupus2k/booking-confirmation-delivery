@@ -27,6 +27,7 @@ export function createWorker(
 ) {
   const jobs = new Map<string, Attempt>();
   let active = 0;
+  let retries = 0;
 
   for (const { delivery } of store.pending()) {
     const nextAt = now() + random() * settings.initialJitterMs;
@@ -43,6 +44,7 @@ export function createWorker(
   async function deliver(booking: Booking, job: Attempt) {
     const id = booking.delivery.id;
     job.sending = true;
+    if (job.attempts > 0) retries++;
     job.attempts++;
     active++;
     try {
@@ -78,5 +80,9 @@ export function createWorker(
     await Promise.all(started);
   }
 
-  return { tick };
+  return {
+    tick,
+    /** Count actual repeat sends in this worker lifetime. */
+    get retries() { return retries; },
+  };
 }

@@ -96,6 +96,11 @@ test("a lost ACK triggers redelivery without a second inbox entry", async () => 
   expect((await booking()).delivery.status).toBe("PENDING");
   await post(phoneUrl + "/control", { mode: "online" }, 204);
   await deliveredOnce();
+  const serverMetrics = await (await fetch(serverUrl + "/metrics")).json();
+  const phoneMetrics = await (await fetch(phoneUrl + "/metrics")).json();
+  expect(serverMetrics.deliveryRetries).toBeGreaterThanOrEqual(1);
+  expect(serverMetrics).not.toHaveProperty("duplicatesPrevented");
+  expect(phoneMetrics.duplicatesPrevented).toBeGreaterThanOrEqual(1);
 });
 
 test("a killed server resumes the same pending delivery after restart", async () => {

@@ -11,6 +11,9 @@ export function buildPhone(
   const app = Fastify();
   let mode: Mode = "online";
 
+  /** Report deduplication where it happens, independently of ACK success. */
+  app.get("/metrics", async () => ({ duplicatesPrevented: inbox.duplicates }));
+
   /** Show the messages visible to guests. */
   app.get("/inbox", async () => inbox.list());
 

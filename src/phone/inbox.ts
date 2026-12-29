@@ -10,6 +10,7 @@ export type Message = {
 
 /** Restore the inbox from disk, starting empty only when the file is missing. */
 export async function openInbox(path: string, write = writeAtomic) {
+  let duplicates = 0;
   const queue = new SerialQueue();
   const messages = new Map<string, Message>();
   try {
@@ -28,7 +29,10 @@ export async function openInbox(path: string, write = writeAtomic) {
   /** Check and persist in one queue slot so simultaneous duplicates share one entry. */
   function receive(message: Message) {
     return queue.run(async () => {
-      if (messages.has(message.deliveryId)) return;
+      if (messages.has(message.deliveryId)) {
+        duplicates++;
+        return;
+      }
       await write(path, JSON.stringify([...messages.values(), message]));
       messages.set(message.deliveryId, message);
     });
@@ -39,5 +43,9 @@ export async function openInbox(path: string, write = writeAtomic) {
     return [...messages.values()];
   }
 
-  return { receive, list };
+  return {
+    receive, list,
+    /** Count duplicate messages skipped since the inbox was opened. */
+    get duplicates() { return duplicates; },
+  };
 }

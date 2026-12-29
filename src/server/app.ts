@@ -1,3 +1,4 @@
+import { createHistogram } from "node:perf_hooks";
 import Fastify from "fastify";
 import type { openStore } from "./store.js";
 
@@ -13,8 +14,24 @@ const body = {
 };
 
 /** Build the booking API without opening a network socket. */
-export function buildApp(store: Awaited<ReturnType<typeof openStore>>) {
+export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = { retries: 0 }) {
   const app = Fastify({ ajv: { customOptions: { coerceTypes: false } } });
+
+  const latency = createHistogram();
+
+  /** Record completed booking requests in microseconds, including validation failures. */
+  app.addHook("onResponse", async (request, reply) => {
+    if (request.method === "POST" && request.routeOptions.url === "/bookings") {
+      latency.record(Math.max(1, Math.round(reply.elapsedTime * 1000)));
+    }
+  });
+
+  /** Expose a local snapshot without contacting the phone or joining the queue. */
+  app.get("/metrics", async () => ({
+    ...store.metrics(),
+    postLatencyP95Ms: latency.count ? latency.percentile(95) / 1000 : null,
+    deliveryRetries: worker.retries,
+  }));
 
   /** Wait for persistence and expose only the reservation ID to the caller. */
   app.post<{ Body: BookingRequest }>("/bookings", { schema: { body } }, async (request, reply) => {

@@ -114,3 +114,40 @@ test("failed ACK persistence leaves the delivery pending for retry", async () =>
   expect(store.byDelivery(id)?.delivery.status).toBe("PENDING");
   expect((await app.inject(ack)).statusCode).toBe(204);
 });
+
+/** Read the server snapshot through the public metrics route. */
+async function metrics() {
+  const response = await app.inject("/metrics");
+  expect(response.statusCode).toBe(200);
+  return response.json();
+}
+
+test("metrics distinguish missing samples, failed writes and committed bookings", async () => {
+  expect(await metrics()).toEqual({
+    totalBookings: 0, confirmed: 0, pending: 0, confirmedPercent: 0, pendingPercent: 0,
+    queuedMutations: 0, averageCommitMs: null, postLatencyP95Ms: null, deliveryRetries: 0,
+  });
+  write.mockRejectedValueOnce(new Error("Disk full"));
+  await post(payload);
+  expect(await metrics()).toMatchObject({ totalBookings: 0, averageCommitMs: null });
+  expect((await metrics()).postLatencyP95Ms).toBeGreaterThan(0);
+  await post(payload);
+  const first = await metrics();
+  expect(first.averageCommitMs).toBeGreaterThan(0);
+  expect(first).toMatchObject({ totalBookings: 1, pending: 1, pendingPercent: 100 });
+  await post(payload);
+  expect((await metrics()).averageCommitMs).toBe(first.averageCommitMs);
+  await store.acknowledge(store.pending()[0].delivery.id);
+  expect(await metrics()).toMatchObject({ confirmed: 1, confirmedPercent: 100, pending: 0 });
+});
+
+test("metrics exclude the active write and its uncommitted candidate", async () => {
+  let snapshot;
+  write.mockImplementationOnce(async (file, contents) => {
+    snapshot = await metrics();
+    await writeAtomic(file, contents);
+  });
+  await Promise.all([store.create("R1", payload.guest), store.create("R1", payload.guest)]);
+  expect(snapshot).toMatchObject({ queuedMutations: 1, totalBookings: 0 });
+  expect(await metrics()).toMatchObject({ queuedMutations: 0, totalBookings: 1 });
+});

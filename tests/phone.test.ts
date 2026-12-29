@@ -151,6 +151,7 @@ test("three ACK endpoint failures trigger redelivery but only one inbox write", 
       time += 60000;
     }
     await worker.tick();
+    expect((await phone.inject("/metrics")).json()).toEqual({ duplicatesPrevented: 3 });
     expect(ack).toHaveBeenCalledTimes(4);
     expect(write).toHaveBeenCalledTimes(1);
   } finally {

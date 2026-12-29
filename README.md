@@ -74,6 +74,27 @@ Send a JSON body to `POST /control` to select a mode for subsequent webhooks.
 
 The phone makes one ACK attempt per accepted online webhook. The server owns retries, so there is only one retry schedule.
 
+## Metrics
+
+Each process serves a read-only JSON snapshot. With the default ports, run these commands while both processes are running.
+
+```sh
+curl http://127.0.0.1:3000/metrics
+curl http://127.0.0.1:3001/metrics
+```
+
+| Owner | Field | Meaning |
+| --- | --- | --- |
+| Server | `totalBookings`, `confirmed`, `pending` | Committed reservations and counts by delivery status, restored from disk at startup. |
+| Server | `confirmedPercent`, `pendingPercent` | Shares of committed reservations from 0 to 100. Both are zero for an empty store. |
+| Server | `postLatencyP95Ms` | Approximate 95th percentile of completed `POST /bookings` requests, including errors, measured with a Node.js histogram. |
+| Server | `queuedMutations` | Operations waiting for the serial queue, excluding the active operation. |
+| Server | `averageCommitMs` | Mean duration of successful snapshot commits, including serialization, file replacement and index updates. Excludes queue time. |
+| Server | `deliveryRetries` | Repeat webhook sends started after the first attempt for each delivery in this process. |
+| Phone | `duplicatesPrevented` | Webhooks skipped because the inbox already contained the delivery ID, regardless of ACK success. |
+
+Timings are in milliseconds and return `null` before the first sample. Timings and operational counters reset when their process restarts. Each endpoint reads local state independently, so the server can report metrics even if the phone is offline.
+
 ## Design decisions
 
 - **One durable record.** Each booking includes its delivery state. Saving both together prevents a crash between accepting a booking and scheduling delivery. The server writes once on creation and once on the first successful ACK. ACKED is terminal.

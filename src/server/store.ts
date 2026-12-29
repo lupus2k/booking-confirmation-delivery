@@ -48,6 +48,8 @@ function validBooking(b: Booking) {
 
 /** Rebuild the three indexes from disk. Reject invalid records and duplicate keys. */
 export async function openStore(path: string, nextCode = generateCode, write = writeAtomic) {
+  let commits = 0;
+  let commitMs = 0;
   const queue = new SerialQueue();
   const reservations = new Map<string, Booking>();
   const codes = new Map<string, Booking>();
@@ -70,10 +72,13 @@ export async function openStore(path: string, nextCode = generateCode, write = w
 
   /** Write a private snapshot before making the candidate visible to readers. */
   async function commit(candidate: Booking) {
+    const start = performance.now();
     const snapshot = new Map(reservations);
     snapshot.set(candidate.reservationId, candidate);
     await write(path, JSON.stringify({ version: 1, bookings: [...snapshot.values()] }));
     index(candidate);
+    commits++;
+    commitMs += performance.now() - start;
   }
 
   /** Try up to ten codes against committed bookings while holding the queue. */
@@ -117,7 +122,25 @@ export async function openStore(path: string, nextCode = generateCode, write = w
     });
   }
 
+  /** Derive delivery totals from committed records and timings from successful writes. */
+  function metrics() {
+    const totalBookings = reservations.size;
+    let confirmed = 0;
+    for (const booking of deliveries.values()) {
+      if (booking.delivery.status === "ACKED") confirmed++;
+    }
+    const pending = totalBookings - confirmed;
+    return {
+      totalBookings, confirmed, pending,
+      confirmedPercent: totalBookings ? 100 * confirmed / totalBookings : 0,
+      pendingPercent: totalBookings ? 100 * pending / totalBookings : 0,
+      queuedMutations: queue.waiting,
+      averageCommitMs: commits ? commitMs / commits : null,
+    };
+  }
+
   return {
+    metrics,
     create,
     acknowledge,
     /** Look up a committed booking by its uppercase confirmation code. */
