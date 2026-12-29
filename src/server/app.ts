@@ -40,5 +40,15 @@ export function buildApp(store: Awaited<ReturnType<typeof openStore>>) {
     return { reservationId, guest, confirmationCode, createdAt };
   });
 
+  /** Confirm a known delivery once, replying only after the ACK is durable. */
+  app.post<{ Params: { deliveryId: string } }>("/deliveries/:deliveryId/ack", async (request, reply) => {
+    try {
+      const found = await store.acknowledge(request.params.deliveryId);
+      return reply.code(found ? 204 : 404).send();
+    } catch {
+      return reply.code(503).send();
+    }
+  });
+
   return app;
 }

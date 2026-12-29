@@ -93,3 +93,24 @@ test("GET reads committed state while POST waits for disk", async () => {
   expect(write).toHaveBeenCalledTimes(1);
   expect((await app.inject("/" + code)).statusCode).toBe(200);
 });
+
+test("ACK persists once and unknown delivery IDs return 404", async () => {
+  await post(payload);
+  const id = store.pending()[0].delivery.id;
+  const ack = { method: "POST", url: `/deliveries/${id}/ack` } as const;
+  expect((await app.inject({ method: "POST", url: "/deliveries/unknown/ack" })).statusCode).toBe(404);
+  expect((await app.inject(ack)).statusCode).toBe(204);
+  expect(store.byDelivery(id)?.delivery.status).toBe("ACKED");
+  expect((await app.inject(ack)).statusCode).toBe(204);
+  expect(write).toHaveBeenCalledTimes(2);
+});
+
+test("failed ACK persistence leaves the delivery pending for retry", async () => {
+  await post(payload);
+  const id = store.pending()[0].delivery.id;
+  const ack = { method: "POST", url: `/deliveries/${id}/ack` } as const;
+  write.mockRejectedValueOnce(new Error("Disk full"));
+  expect((await app.inject(ack)).statusCode).toBe(503);
+  expect(store.byDelivery(id)?.delivery.status).toBe("PENDING");
+  expect((await app.inject(ack)).statusCode).toBe(204);
+});
