@@ -1,4 +1,5 @@
 export const config = {
+  shutdownTimeoutMs: Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 10000),
   port: Number(process.env.SERVER_PORT ?? 3000),
   bookingsFile: process.env.BOOKINGS_FILE ?? "data/bookings.json",
   webhookUrl: process.env.WEBHOOK_URL ?? "http://127.0.0.1:3001/webhook",

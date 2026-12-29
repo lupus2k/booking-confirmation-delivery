@@ -140,6 +140,8 @@ export async function openStore(path: string, nextCode = generateCode, write = w
   }
 
   return {
+    /** Finish queued writes even if their HTTP clients have disconnected. */
+    drain: () => queue.drain(),
     metrics,
     create,
     acknowledge,

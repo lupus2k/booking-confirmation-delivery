@@ -17,6 +17,9 @@ const body = {
 export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = { retries: 0 }) {
   const app = Fastify({ ajv: { customOptions: { coerceTypes: false } } });
 
+  /** Drain outstanding mutations after Fastify finishes active requests. */
+  app.addHook("onClose", async () => store.drain());
+
   const latency = createHistogram();
 
   /** Record completed booking requests in microseconds, including validation failures. */

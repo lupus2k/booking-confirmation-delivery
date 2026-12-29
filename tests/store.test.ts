@@ -98,3 +98,14 @@ test("reopening the store restores delivery totals but resets commit timing", as
     queuedMutations: 0, averageCommitMs: null,
   });
 });
+
+test("shutdown drains active and queued mutations even after a failed write", async () => {
+  const write = vi.fn(writeAtomic).mockRejectedValueOnce(new Error("Disk full"));
+  const store = await openStore(path, undefined, write);
+  const first = store.create("R1", guest).catch(() => "failed");
+  const second = store.create("R2", guest);
+  const third = store.create("R3", guest);
+  await store.drain();
+  expect((await onDisk()).map(b => b.reservationId)).toEqual(["R2", "R3"]);
+  expect(await Promise.all([first, second, third])).toEqual(["failed", "created", "created"]);
+});

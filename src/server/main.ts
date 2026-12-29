@@ -6,5 +6,36 @@ import { openStore } from "./store.js";
 const store = await openStore(config.bookingsFile);
 const worker = createWorker(store);
 const app = buildApp(store, worker);
-await app.listen({ port: config.port });
-setInterval(worker.tick, config.pollMs);
+let closing = false;
+
+/** Close keep-alive sockets once their final response has been sent. */
+app.addHook("onSend", async (_request, reply, payload) => {
+  if (closing) reply.header("connection", "close");
+  return payload;
+});
+
+await app.listen({ host: "127.0.0.1", port: config.port });
+const polling = setInterval(worker.tick, config.pollMs);
+
+/** Stop dispatching deliveries and let accepted HTTP requests and writes finish. */
+async function shutdown() {
+  if (closing) return;
+  closing = true;
+  clearInterval(polling);
+
+  setTimeout(() => {
+    console.error("Server shutdown timed out");
+    process.exit(1);
+  }, config.shutdownTimeoutMs);
+
+  try {
+    await app.close();
+    process.exit(0);
+  } catch (error) {
+    console.error("Server shutdown failed", error);
+    process.exit(1);
+  }
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

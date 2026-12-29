@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { request } from "node:http";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { launch } from "../scripts/processes.js";
@@ -114,4 +116,49 @@ test("a killed server resumes the same pending delivery after restart", async ()
 
   await deliveredOnce();
   expect((await booking()).delivery.id).toBe(pending.delivery.id);
+});
+
+/** Pause a booking after the server accepts its headers but before the body completes. */
+async function beginBooking() {
+  const body = JSON.stringify(reservation);
+  const req = request(serverUrl + "/bookings", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(body),
+      Expect: "100-continue",
+    },
+  });
+  req.flushHeaders();
+  await once(req, "continue");
+  req.write(body.slice(0, -1));
+  return req;
+}
+
+test.each(["SIGTERM", "SIGINT"] as const)("%s drains an accepted booking and stops polling", async signal => {
+  const req = await beginBooking();
+  const response = once(req, "response");
+  const exited = once(pair.server, "exit");
+  pair.server.kill(signal);
+  await vi.waitFor(async () => {
+    await expect(fetch(serverUrl + "/metrics")).rejects.toThrow();
+  }, wait);
+  req.end("}");
+  const [reply] = await response;
+  reply.resume();
+  expect(reply.statusCode).toBe(201);
+  expect(await exited).toEqual([0, null]);
+  expect((await booking()).delivery.status).toBe("PENDING");
+  expect(await inbox()).toEqual([]);
+  await pair.restartServer();
+  await deliveredOnce();
+});
+
+test("shutdown forces a nonzero exit when an accepted request stalls", async () => {
+  const req = await beginBooking();
+  req.on("error", () => {});
+  const exited = once(pair.server, "exit");
+  pair.server.kill("SIGTERM");
+  expect(await exited).toEqual([1, null]);
+  req.destroy();
 });

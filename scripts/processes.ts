@@ -38,6 +38,7 @@ export async function launch() {
       stdio: "inherit",
       env: {
         ...process.env,
+        SHUTDOWN_TIMEOUT_MS: "1000",
         SERVER_PORT: new URL(serverUrl).port,
         PHONE_PORT: new URL(phoneUrl).port,
         SERVER_URL: serverUrl,
@@ -69,5 +70,9 @@ export async function launch() {
     await rm(dir, { recursive: true, force: true });
   }
 
-  return { serverUrl, phoneUrl, dir, retryMs, restartServer, close };
+  return {
+    serverUrl, phoneUrl, dir, retryMs, restartServer, close,
+    /** Expose the current server process for signal and exit assertions. */
+    get server() { return server; },
+  };
 }

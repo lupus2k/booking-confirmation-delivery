@@ -74,6 +74,14 @@ Send a JSON body to `POST /control` to select a mode for subsequent webhooks.
 
 The phone makes one ACK attempt per accepted online webhook. The server owns retries, so there is only one retry schedule.
 
+## Graceful server shutdown
+
+The server listens on `127.0.0.1`. On `SIGTERM` or `SIGINT`, the server stops worker polling and closes the HTTP listener. Fastify lets active requests finish, then the server drains any remaining queued mutations, including writes from disconnected clients. Repeated signals do not restart the deadline.
+
+The server exits with code 0 after draining. It does not wait for guest ACKs. An in-flight webhook may be interrupted, so the next startup retries persisted pending deliveries with their original IDs. The phone deduplicates them.
+
+If shutdown fails or exceeds `SHUTDOWN_TIMEOUT_MS` (10 seconds by default), the server exits with code 1. An unfinished request may have committed without returning a response. Retry it with the same reservation ID and guest.
+
 ## Metrics
 
 Each process serves a read-only JSON snapshot. With the default ports, run these commands while both processes are running.
