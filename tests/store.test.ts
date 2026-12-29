@@ -99,6 +99,13 @@ test("reopening the store restores delivery totals but resets commit timing", as
   });
 });
 
+test("new booking codes cannot collide with the readiness route", async () => {
+  const next = vi.fn(() => "ABCDE").mockReturnValueOnce("READY");
+  const store = await openStore(path, next);
+  await store.create("R1", guest);
+  expect(store.byCode("ABCDE")?.reservationId).toBe("R1");
+});
+
 test("shutdown drains active and queued mutations even after a failed write", async () => {
   const write = vi.fn(writeAtomic).mockRejectedValueOnce(new Error("Disk full"));
   const store = await openStore(path, undefined, write);

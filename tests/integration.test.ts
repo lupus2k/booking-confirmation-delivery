@@ -18,7 +18,7 @@ let pair: Awaited<ReturnType<typeof launch>>;
 /** Probe existing read endpoints until both processes accept requests. */
 async function ready() {
   await vi.waitFor(async () => {
-    expect((await fetch(serverUrl + "/XXXXX")).status).toBe(404);
+    expect((await fetch(serverUrl + "/ready")).status).toBe(200);
     expect(await inbox()).toEqual([]);
   }, wait);
 }
@@ -83,6 +83,8 @@ test("an online phone receives and acknowledges a booking", async () => {
 
 test("an offline phone receives the booking once after reconnecting", async () => {
   await post(phoneUrl + "/control", { mode: "offline" }, 204);
+  expect((await fetch(serverUrl + "/health")).status).toBe(200);
+  expect((await fetch(serverUrl + "/ready")).status).toBe(200);
   await post(serverUrl + "/bookings", reservation, 201);
   await sleep(3 * pair.retryMs);
   expect(await inbox()).toEqual([]);

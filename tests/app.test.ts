@@ -151,3 +151,20 @@ test("metrics exclude the active write and its uncommitted candidate", async () 
   expect(snapshot).toMatchObject({ queuedMutations: 1, totalBookings: 0 });
   expect(await metrics()).toMatchObject({ queuedMutations: 0, totalBookings: 1 });
 });
+
+test("only probes are available during recovery and activation enables bookings", async () => {
+  const starting = buildApp();
+  try {
+    expect((await starting.inject("/health")).statusCode).toBe(200);
+    expect((await starting.inject("/ready")).statusCode).toBe(503);
+    expect((await starting.inject("/A2B34")).statusCode).toBe(503);
+    const request = { method: "POST", url: "/bookings", payload } as const;
+    expect((await starting.inject(request)).statusCode).toBe(503);
+    expect(write).not.toHaveBeenCalled();
+    starting.activate(store, { retries: 0 });
+    expect((await starting.inject("/ready")).statusCode).toBe(200);
+    expect((await starting.inject(request)).statusCode).toBe(201);
+  } finally {
+    await starting.close();
+  }
+});

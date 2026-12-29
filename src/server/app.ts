@@ -3,6 +3,7 @@ import Fastify from "fastify";
 import type { openStore } from "./store.js";
 
 type BookingRequest = { reservationId: string; guest: string };
+type Store = Awaited<ReturnType<typeof openStore>>;
 
 const body = {
   type: "object",
@@ -14,11 +15,34 @@ const body = {
 };
 
 /** Build the booking API without opening a network socket. */
-export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = { retries: 0 }) {
+export function buildApp(store?: Store, worker = { retries: 0 }) {
   const app = Fastify({ ajv: { customOptions: { coerceTypes: false } } });
 
+  /** Publish the recovered store and worker together after startup. */
+  function activate(recovered: Store, running: { retries: number }) {
+    worker = running;
+    store = recovered;
+  }
+
+  /** Report process liveness independently of storage and phone availability. */
+  app.get("/health", async () => ({ status: "ok" }));
+
+  /** Only accept business requests after all persisted indexes are available. */
+  app.get("/ready", async (_request, reply) => {
+    if (!store) return reply.code(503).send({ status: "starting" });
+    return { status: "ready" };
+  });
+
+  /** Keep probes accessible while the store is loading. */
+  app.addHook("onRequest", async (request, reply) => {
+    const route = request.routeOptions.url;
+    if (!store && route !== "/health" && route !== "/ready") {
+      return reply.code(503).send({ status: "starting" });
+    }
+  });
+
   /** Drain outstanding mutations after Fastify finishes active requests. */
-  app.addHook("onClose", async () => store.drain());
+  app.addHook("onClose", async () => store?.drain());
 
   const latency = createHistogram();
 
@@ -31,7 +55,7 @@ export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = 
 
   /** Expose a local snapshot without contacting the phone or joining the queue. */
   app.get("/metrics", async () => ({
-    ...store.metrics(),
+    ...store!.metrics(),
     postLatencyP95Ms: latency.count ? latency.percentile(95) / 1000 : null,
     deliveryRetries: worker.retries,
   }));
@@ -40,7 +64,7 @@ export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = 
   app.post<{ Body: BookingRequest }>("/bookings", { schema: { body } }, async (request, reply) => {
     const { reservationId, guest } = request.body;
     try {
-      const result = await store.create(reservationId, guest);
+      const result = await store!.create(reservationId, guest);
       if (result === "conflict") return reply.code(409).send({ reservationId });
       return reply.code(result === "created" ? 201 : 200).send({ reservationId });
     } catch {
@@ -53,7 +77,7 @@ export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = 
     const { code } = request.params;
     if (!/^[a-zA-Z0-9]{5}$/.test(code)) return reply.code(400).send();
 
-    const booking = store.byCode(code.toUpperCase());
+    const booking = store!.byCode(code.toUpperCase());
     if (!booking) return reply.code(404).send();
 
     const { reservationId, guest, confirmationCode, createdAt } = booking;
@@ -63,12 +87,12 @@ export function buildApp(store: Awaited<ReturnType<typeof openStore>>, worker = 
   /** Confirm a known delivery once, replying only after the ACK is durable. */
   app.post<{ Params: { deliveryId: string } }>("/deliveries/:deliveryId/ack", async (request, reply) => {
     try {
-      const found = await store.acknowledge(request.params.deliveryId);
+      const found = await store!.acknowledge(request.params.deliveryId);
       return reply.code(found ? 204 : 404).send();
     } catch {
       return reply.code(503).send();
     }
   });
 
-  return app;
+  return Object.assign(app, { activate });
 }

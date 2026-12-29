@@ -85,7 +85,7 @@ export async function openStore(path: string, nextCode = generateCode, write = w
   function availableCode() {
     for (let attempt = 0; attempt < 10; attempt++) {
       const code = nextCode();
-      if (!codes.has(code)) return code;
+      if (code !== "READY" && !codes.has(code)) return code;
     }
     throw new Error("No confirmation code available");
   }

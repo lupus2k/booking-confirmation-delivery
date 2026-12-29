@@ -60,6 +60,13 @@ Use the five-character `confirmationCode` from the inbox in `GET /:code` on port
 
 The reservation ID must be a string with at least one non-whitespace character and at most 100 characters. The guest is an email address validated using Fastify's email format. Type coercion is disabled. IDs and email addresses are compared exactly as received.
 
+### Server probes
+
+- `GET /health` returns 200 while the HTTP server is running, including during recovery.
+- `GET /ready` returns 503 until the booking file has been loaded and the worker initialized, then 200. Business routes return 503 during recovery. An offline phone does not affect readiness.
+
+An uncertain rename still terminates the process. The probes become reachable again when the next process opens its listener. Invalid persisted data aborts startup. New bookings skip the code `READY` because lowercase `/ready` is reserved for the probe. Existing bookings with that code remain accessible via `/READY`.
+
 ### Phone API
 
 One process simulates all guests. `GET /inbox` shows all saved messages. Each `POST /webhook` carries a delivery ID, recipient and confirmation. A successful save or recognized duplicate returns 202. A failed save returns 503 and suppresses the ACK.

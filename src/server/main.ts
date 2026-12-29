@@ -3,9 +3,7 @@ import { buildApp } from "./app.js";
 import { config } from "./config.js";
 import { openStore } from "./store.js";
 
-const store = await openStore(config.bookingsFile);
-const worker = createWorker(store);
-const app = buildApp(store, worker);
+const app = buildApp();
 let closing = false;
 
 /** Close keep-alive sockets once their final response has been sent. */
@@ -15,6 +13,9 @@ app.addHook("onSend", async (_request, reply, payload) => {
 });
 
 await app.listen({ host: "127.0.0.1", port: config.port });
+const store = await openStore(config.bookingsFile);
+const worker = createWorker(store);
+app.activate(store, worker);
 const polling = setInterval(worker.tick, config.pollMs);
 
 /** Stop dispatching deliveries and let accepted HTTP requests and writes finish. */

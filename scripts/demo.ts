@@ -90,8 +90,8 @@ async function confirmed(booking: Booking) {
 try {
   console.log("Starting local server and phone...");
   await waitFor(async () => {
-    const response = await fetch(serverUrl + "/XXXXX", { signal: AbortSignal.timeout(1000) });
-    assert.equal(response.status, 404);
+    const response = await fetch(serverUrl + "/ready", { signal: AbortSignal.timeout(1000) });
+    assert.equal(response.status, 200);
     assert.deepEqual(await messages("R1"), []);
   });
 
