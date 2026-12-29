@@ -137,10 +137,11 @@ Timings are in milliseconds and return `null` before the first sample. Timings a
 
 ## Limits and production considerations
 
-- This simulation trusts local callers. The booking and ACK endpoints have no authentication. The ACK relies on a hard-to-guess UUID. The five-character lookup code is not a credential. A production service would authenticate requests, restrict access to guest data and rate-limit lookups.
-- A single process owns each file. The design assumes local atomic rename and does not sync the parent directory. A power failure can therefore lose a recent rename.
-- The queue has no size limit. Each mutation rewrites the entire file and the worker scans deliveries in memory. Higher volumes would call for backpressure and a different storage strategy, such as an append-only log with compaction.
-- An AWS deployment could reserve the code and reservation ID together with DynamoDB `TransactWriteItems`, publish changes through DynamoDB Streams to SQS, and periodically reconcile pending deliveries. Receivers would still need durable deduplication.
+- **Security.** This simulation trusts local callers. Production endpoints would require authentication, authorization and rate limiting. A five-character confirmation code is not an authentication credential.
+- **Durability.** Atomic replacement and file synchronization protect against partial writes. The parent directory is not synchronized, so a power failure could still lose a recent rename.
+- **Scalability.** I chose JSON persistence because the challenge prohibits databases. Under high concurrency (e.g. 10,000 simultaneous requests), the single writer, unbounded mutation queue and full-file serialization would become potential bottlenecks. Group commit and backpressure could improve throughput, but would not solve horizontal scalability. This scenario has not been benchmarked.
+- **Production architecture.** I would consider API Gateway, Lambda and DynamoDB. The key-based access patterns fit DynamoDB well, and conditional writes and transactions would preserve booking idempotency, code uniqueness and outbox consistency across multiple instances without process-local coordination. PostgreSQL would also be a valid alternative.
+- **Delivery infrastructure.** DynamoDB Streams and SQS would decouple booking creation from delivery processing. A reconciliation mechanism would recover outstanding deliveries. Persistent ACKs and receiver-side deduplication would still be necessary, regardless of the infrastructure.
 
 ### Possible improvement: group commit
 
