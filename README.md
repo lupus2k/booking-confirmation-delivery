@@ -2,7 +2,7 @@
 
 A Fastify server saves a booking and delivers its confirmation code to a simulated phone. The phone stores one message per delivery ID. Both processes use asynchronous local file I/O. No database or external messaging service is required.
 
-## Run in three commands
+## HOW TO RUN
 
 Use Node.js 24 or later and npm. Run these commands from the repository root.
 
@@ -15,6 +15,32 @@ npm run demo
 The demo starts both processes on local ports with temporary files. It checks normal delivery, an offline phone, a lost acknowledgement (ACK), and a server crash with a pending delivery. Each scenario must finish with a persisted ACK and exactly one matching inbox entry. A failed check exits with a nonzero status. The demo cleans up its processes and files on exit through its `finally` block.
 
 Run `npm run typecheck` for strict TypeScript checks. The tests include real local HTTP requests and process restarts, so the environment must allow loopback connections.
+
+## ASSUMPTIONS
+
+- **"Never receive twice" means the guest sees one message.** A lost ACK looks the same as a lost message, so the server may repeat the webhook. The phone discards repeats by delivery ID, as long as it keeps its inbox.
+- **Only the ACK confirms delivery.** A 202 from the webhook is not enough. The server keeps retrying, with no attempt limit, until it saves the ACK.
+- **The guest contact is an email address.** It identifies the recipient, but no email is sent. The channel is a local webhook, and one phone process simulates every guest.
+- **A reservation ID identifies one booking.** Repeating it with the same guest is a safe retry and does not send a new confirmation. Repeating it with a different guest is a conflict.
+- **Codes are case-insensitive.** They are stored in uppercase, and `GET /:code` accepts either case.
+- **One server process owns the booking file.** Uniqueness checks rely on that single writer.
+
+## NOT BUILT
+
+Known gaps in the current code:
+
+- **Fair retry order.** The worker checks pending deliveries from oldest to newest. If hundreds are pending and the phone hangs until each request times out, older retries can take every slot and delay new bookings by minutes. I would dispatch the delivery that has been due the longest first.
+- **Error logging.** Failed writes return 503 and failed webhooks are retried, but the cause is not logged. I would add structured logs without guest emails or confirmation codes.
+- **Configuration validation.** An invalid number in an environment variable is not rejected at startup.
+
+Left out of scope:
+
+- **Authentication and rate limiting.** Without them, a caller who knows or guesses a reservation ID can use the 200 and 409 responses to test which guest contact it belongs to. Confirmation codes can also be guessed through `GET /:code`.
+- **Multiple server instances.** This would need shared storage with conditional writes.
+- **Group commit and backpressure.** I have no measured load that justifies the added complexity.
+- **A real delivery channel and a UI.** The brief asks for a simulated channel and makes the UI optional.
+
+See [Limits and production considerations](#limits-and-production-considerations) for the production approach.
 
 ## Delivery flow
 
@@ -145,12 +171,27 @@ Timings are in milliseconds and return `null` before the first sample. Timings a
 
 ### Possible improvement: group commit
 
-Today, each mutation that changes state writes its own snapshot. We kept this approach because each request has a clear success or failure outcome and we have no measured throughput requirement that justifies batching.
+Today, each mutation that changes state writes its own snapshot. I kept this approach because each request has a clear success or failure outcome and I have no measured throughput requirement that justifies batching.
 
-If concurrent writes become a bottleneck, the server could group mutations that arrive during a disk write into the next snapshot without adding a batching delay. This would spread the cost of rewriting and syncing the file across several requests. Each mutation would need to see earlier changes in the batch to preserve uniqueness. All successful changes would become visible together after the rename, and a failed write would fail the whole batch. That shared failure handling is the main complexity we chose to avoid.
+If concurrent writes become a bottleneck, the server could group mutations that arrive during a disk write into the next snapshot without adding a batching delay. This would spread the cost of rewriting and syncing the file across several requests. Each mutation would need to see earlier changes in the batch to preserve uniqueness. All successful changes would become visible together after the rename, and a failed write would fail the whole batch. That shared failure handling is the main complexity I chose to avoid.
 
-## Time and AI assistance
+## Extras
 
-Actual time spent is tracked by the author in the implementation plan. No estimate is reported as elapsed time.
+I finished the core with some time left, so I added these features beyond the brief:
 
-OpenAI Codex assisted with implementation, tests, the demo, documentation and verification. The author supplied the plan, reviewed the delivery guarantees between phases and requested additional coverage for repeated ACK failures.
+- Observability and metrics
+- Graceful shutdown
+- Configurable failure simulator
+- Health and readiness checks
+
+## AI LOG
+
+1. **Claude:** I started by discussing the brief and how I would approach it. We debated the logic and behavior of the system.
+2. **ChatGPT:** I took that discussion further and put together the first implementation plan.
+3. **Claude:** I went back to review and correct the plan.
+4. **Codex:** It implemented the plan, including tests, the demo and documentation. I reviewed the code line by line as it was written, ran the tests and suggested changes along the way, such as additional coverage for repeated ACK failures.
+5. **Claude Code:** It reviewed the repository before submission and helped edit this README.
+
+## TIME SPENT
+
+Less than 4 hours in total, including the design discussions, implementation, review and documentation.
