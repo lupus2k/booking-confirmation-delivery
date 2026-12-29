@@ -94,6 +94,12 @@ The phone makes one ACK attempt per accepted online webhook. The server owns ret
 - The queue has no size limit. Each mutation rewrites the entire file and the worker scans deliveries in memory. Higher volumes would call for backpressure and a different storage strategy, such as an append-only log with compaction.
 - An AWS deployment could reserve the code and reservation ID together with DynamoDB `TransactWriteItems`, publish changes through DynamoDB Streams to SQS, and periodically reconcile pending deliveries. Receivers would still need durable deduplication.
 
+### Possible improvement: group commit
+
+Today, each mutation that changes state writes its own snapshot. We kept this approach because each request has a clear success or failure outcome and we have no measured throughput requirement that justifies batching.
+
+If concurrent writes become a bottleneck, the server could group mutations that arrive during a disk write into the next snapshot without adding a batching delay. This would spread the cost of rewriting and syncing the file across several requests. Each mutation would need to see earlier changes in the batch to preserve uniqueness. All successful changes would become visible together after the rename, and a failed write would fail the whole batch. That shared failure handling is the main complexity we chose to avoid.
+
 ## Time and AI assistance
 
 Actual time spent is tracked by the author in the implementation plan. No estimate is reported as elapsed time.
