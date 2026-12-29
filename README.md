@@ -1,0 +1,101 @@
+# Booking confirmation delivery
+
+A Fastify server saves a booking and delivers its confirmation code to a simulated phone. The phone stores one message per delivery ID. Both processes use asynchronous local file I/O. No database or external messaging service is required.
+
+## Run in three commands
+
+Use Node.js 24 or later and npm. Run these commands from the repository root.
+
+```sh
+npm ci
+npm test
+npm run demo
+```
+
+The demo starts both processes on local ports with temporary files. It checks normal delivery, an offline phone, a lost acknowledgement (ACK), and a server crash with a pending delivery. Each scenario must finish with a persisted ACK and exactly one matching inbox entry. A failed check exits with a nonzero status. The demo cleans up its processes and files on exit through its `finally` block.
+
+Run `npm run typecheck` for strict TypeScript checks. The tests include real local HTTP requests and process restarts, so the environment must allow loopback connections.
+
+## Delivery flow
+
+```text
+Client                 Server and worker                   Phone
+  | POST /bookings       |                                   |
+  |--------------------->| save booking + PENDING            |
+  |<-- 201 {reservationId}                                   |
+  |                      | POST /webhook (stable deliveryId) |
+  |                      |---------------------------------->|
+  |                      |                       save once per deliveryId
+  |                      |<----------------------------- 202 |
+  |                      |<-- POST /deliveries/:id/ack ------|
+  |                      | save ACKED                        |
+  |                      |----------------------------- 204->|
+  | GET /:code           |                                   |
+  |--------------------->|                                   |
+  |<-- booking details --|                                   |
+```
+
+The server retries until it records the ACK, even after a successful webhook response. If an ACK gets lost, **the same message can cross the network more than once**. The phone recognizes the persisted delivery ID, skips the second inbox write and sends another ACK. The server provides at-least-once delivery under eventual recovery. Deduplication makes the message visible once as long as the phone retains its inbox.
+
+## Try it manually
+
+After installation, run `npm run phone` and `npm run dev` in separate terminals. Both processes keep their files under `data/` across restarts. In a third terminal, create a booking and check the phone after delivery.
+
+```sh
+curl -i http://127.0.0.1:3000/bookings \
+  -H 'Content-Type: application/json' \
+  -d '{"reservationId":"R123","guest":"ana@example.com"}'
+curl http://127.0.0.1:3001/inbox
+```
+
+Use the five-character `confirmationCode` from the inbox in `GET /:code` on port 3000. The POST response omits both the code and the delivery ID, including in headers.
+
+### Server API
+
+| Request | Behavior |
+| --- | --- |
+| `POST /bookings` | Returns only `reservationId` on success. A new booking returns 201 after persistence. Repeating the ID with the same guest returns 200, or 409 for a different guest. Invalid input returns 400. A failed write or ten code collisions returns 503. |
+| `GET /:code` | Accepts five ASCII letters or digits, case-insensitively. Returns 200 with `reservationId`, `guest`, `confirmationCode` and `createdAt`. Invalid format returns 400 and an unknown code returns 404. |
+| `POST /deliveries/:deliveryId/ack` | Returns 204 after persistence or immediately for an already acknowledged delivery. An unknown ID returns 404 and a failed write returns 503. |
+
+The reservation ID must be a string with at least one non-whitespace character and at most 100 characters. The guest is an email address validated using Fastify's email format. Type coercion is disabled. IDs and email addresses are compared exactly as received.
+
+### Phone API
+
+One process simulates all guests. `GET /inbox` shows all saved messages. Each `POST /webhook` carries a delivery ID, recipient and confirmation. A successful save or recognized duplicate returns 202. A failed save returns 503 and suppresses the ACK.
+
+Send a JSON body to `POST /control` to select a mode for subsequent webhooks.
+
+| Body | Behavior |
+| --- | --- |
+| `{"mode":"online"}` | Save once and send an ACK on every receipt. This is the startup default. |
+| `{"mode":"offline"}` | Close the webhook connection without saving or acknowledging. |
+| `{"mode":"drop-ack"}` | Save once and return 202 without sending an ACK. |
+
+The phone makes one ACK attempt per accepted online webhook. The server owns retries, so there is only one retry schedule.
+
+## Design decisions
+
+- **One durable record.** Each booking includes its delivery state. Saving both together prevents a crash between accepting a booking and scheduling delivery. The server writes once on creation and once on the first successful ACK. ACKED is terminal.
+- **Serialized mutations.** Each process has its own promise queue. Checks and writes share a queue slot, so concurrent requests cannot claim the same ID or code. A failed operation releases the queue. Reads use committed in-memory indexes and can proceed during writes.
+- **Atomic replacement.** Each write builds a private snapshot, writes a temporary file in the same directory, calls `fsync`, closes the file and renames it over the target. Only then are readers allowed to see the change. A failure before rename leaves the previous state visible. A rename error terminates the process because the outcome is uncertain. Startup reads disk again. Missing files start empty. Malformed JSON or an unsupported booking version stops startup.
+- **Short codes.** Five independent draws with `crypto.randomInt` over A–Z and 0–9 provide 60,466,176 possible codes. The server checks its index and tries up to ten candidates to bound the work per request.
+- **Bounded concurrency.** The worker allows one active request per delivery and ten overall by default. Each webhook times out after two seconds. After a send, the worker checks the committed state again so an ACK received during the request stops further retries.
+- **In-memory retries.** Delays double from one second to 60 seconds with ±20% jitter and a hard 60-second delay cap. Polling and busy slots can delay actual dispatch. Restarting resets attempt counts and deadlines. Pending deliveries resume with an initial random delay of up to one second to spread the load.
+
+## Configuration
+
+[.env.example](.env.example) lists the defaults for ports, file paths, URLs, concurrency and timing in milliseconds. Export overrides in the shell before starting each process. The scripts do not load a `.env` file automatically. Keep URLs local. When changing ports, update the corresponding `SERVER_URL` or `WEBHOOK_URL` as well.
+
+## Limits and production considerations
+
+- This simulation trusts local callers. The booking and ACK endpoints have no authentication. The ACK relies on a hard-to-guess UUID. The five-character lookup code is not a credential. A production service would authenticate requests, restrict access to guest data and rate-limit lookups.
+- A single process owns each file. The design assumes local atomic rename and does not sync the parent directory. A power failure can therefore lose a recent rename.
+- The queue has no size limit. Each mutation rewrites the entire file and the worker scans deliveries in memory. Higher volumes would call for backpressure and a different storage strategy, such as an append-only log with compaction.
+- An AWS deployment could reserve the code and reservation ID together with DynamoDB `TransactWriteItems`, publish changes through DynamoDB Streams to SQS, and periodically reconcile pending deliveries. Receivers would still need durable deduplication.
+
+## Time and AI assistance
+
+Actual time spent is tracked by the author in the implementation plan. No estimate is reported as elapsed time.
+
+OpenAI Codex assisted with implementation, tests, the demo, documentation and verification. The author supplied the plan, reviewed the delivery guarantees between phases and requested additional coverage for repeated ACK failures.
