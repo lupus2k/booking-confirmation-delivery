@@ -4,9 +4,22 @@ import { writeAtomic } from "../shared/atomic-file.js";
 import { SerialQueue } from "../shared/serial-queue.js";
 import { generateCode } from "./code-generator.js";
 
-export type Booking = Readonly<{
+export type Contact = {
+  guest?: string;
+  phone?: string;
+  channel?: "guest" | "phone";
+};
+
+/** Only an explicit preference is stored. Otherwise prefer the available phone. */
+export function effectiveChannel(contact: Contact) {
+  return contact.channel ?? (contact.phone ? "phone" : "guest");
+}
+
+export const phonePattern = /^\+?[0-9](?:[ ()-]*[0-9])+$/;
+
+export type Booking = Readonly<Contact & {
   reservationId: string;
-  guest: string;
+  version: number;
   confirmationCode: string;
   createdAt: string;
   delivery: Readonly<{
@@ -30,14 +43,19 @@ async function load(path: string): Promise<Booking[]> {
   if (data?.version !== 1 || !Array.isArray(data.bookings)) {
     throw new Error("Invalid or unsupported booking file");
   }
-  return data.bookings;
+  // Snapshots created before per-booking versioning start at revision 1.
+  return data.bookings.map((booking: Booking) => booking?.version === undefined ? { ...booking, version: 1 } : booking);
 }
 
 /** Check required fields and whether the ACK timestamp matches the delivery status. */
 function validBooking(b: Booking) {
   const d = b?.delivery;
   return typeof b?.reservationId === "string" && b.reservationId.length > 0 &&
-    typeof b.guest === "string" && b.guest.length > 0 &&
+    Number.isSafeInteger(b.version) && b.version >= 1 &&
+    (b.guest === undefined || (typeof b.guest === "string" && b.guest.length > 0)) &&
+    (b.phone === undefined || (typeof b.phone === "string" && phonePattern.test(b.phone))) &&
+    (b.channel === undefined || b.channel === "guest" || b.channel === "phone") &&
+    b[effectiveChannel(b)] !== undefined &&
     typeof b.confirmationCode === "string" && /^[A-Z0-9]{5}$/.test(b.confirmationCode) &&
     typeof b.createdAt === "string" && Number.isFinite(Date.parse(b.createdAt)) &&
     typeof d?.id === "string" && d.id.length > 0 &&
@@ -90,20 +108,57 @@ export async function openStore(path: string, nextCode = generateCode, write = w
     throw new Error("No confirmation code available");
   }
 
-  /** Persist a new booking and pending delivery together. For repeated IDs, compare guests without writing. */
-  function create(reservationId: string, guest: string) {
+  /** Persist a new booking and pending delivery together. For repeated IDs, compare contacts without writing. */
+  function create(reservationId: string, guest: string | undefined, { phone, channel }: Omit<Contact, "guest"> = {}) {
     return queue.run(async () => {
       const existing = reservations.get(reservationId);
-      if (existing) return existing.guest === guest ? "existing" : "conflict";
+      if (existing) {
+        const same = existing.guest === guest && existing.phone === phone &&
+          effectiveChannel(existing) === effectiveChannel({ phone, channel });
+        return same ? "existing" : "conflict";
+      }
 
       await commit({
         reservationId,
+        version: 1,
         guest,
+        phone,
+        channel,
         confirmationCode: availableCode(),
         createdAt: new Date().toISOString(),
         delivery: { id: randomUUID(), status: "PENDING", acknowledgedAt: null },
       });
       return "created";
+    });
+  }
+
+  /** Merge against the latest committed contacts in the same queue slot as the write. */
+  function updateContact(reservationId: string, patch: Contact) {
+    return queue.run(async () => {
+      const current = reservations.get(reservationId);
+      if (!current) return { status: 404, error: "Booking not found" };
+
+      const guest = patch.guest === "" ? undefined : patch.guest ?? current.guest;
+      const phone = patch.phone === "" ? undefined : patch.phone ?? current.phone;
+      if (!guest && !phone) {
+        return { status: 400, error: "Cannot remove the last contact. Keep at least one of guest or phone." };
+      }
+      const previous = effectiveChannel(current);
+      const contacts = { guest, phone };
+      if (patch.channel && !contacts[patch.channel]) {
+        return { status: 400, error: `Channel ${patch.channel} requires a non-empty ${patch.channel}.` };
+      }
+      const preference = patch.channel ?? (contacts[previous] ? current.channel : undefined);
+      const channel = effectiveChannel({ ...contacts, channel: preference });
+      const changed = guest !== current.guest || phone !== current.phone || channel !== previous;
+      if (changed || preference !== current.channel) {
+        const version = changed ? current.version + 1 : current.version;
+        await commit({ ...current, ...contacts, channel: preference, version });
+      }
+      const channelChange = !patch.channel && channel !== previous
+        ? { from: previous, to: channel, reason: contacts[previous] ? "phone_added" : "contact_removed" }
+        : undefined;
+      return { status: 200, reservationId, channel, channelChange };
     });
   }
 
@@ -144,6 +199,7 @@ export async function openStore(path: string, nextCode = generateCode, write = w
     drain: () => queue.drain(),
     metrics,
     create,
+    updateContact,
     acknowledge,
     /** Look up a committed booking by its uppercase confirmation code. */
     byCode: (code: string) => codes.get(code),

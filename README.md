@@ -18,10 +18,10 @@ Run `npm run typecheck` for strict TypeScript checks. The tests include real loc
 
 ## ASSUMPTIONS
 
-- **"Never receive twice" means the guest sees one message.** A lost ACK looks the same as a lost message, so the server may repeat the webhook. The phone discards repeats by delivery ID, as long as it keeps its inbox.
+- **A guest can receive the code twice across contacts.** If the old recipient received the code but its ACK was lost, a retry to the new recipient can deliver it again. The simulator shares one inbox and deduplicates by delivery ID, so it hides this risk across independent real channels. A late ACK from the old contact is accepted and stops future attempts, even after a contact change. An already dispatched request cannot be recalled.
 - **Only the ACK confirms delivery.** A 202 from the webhook is not enough. The server keeps retrying, with no attempt limit, until it saves the ACK.
-- **The guest contact is an email address.** It identifies the recipient, but no email is sent. The channel is a local webhook, and one phone process simulates every guest.
-- **A reservation ID identifies one booking.** Repeating it with the same guest is a safe retry and does not send a new confirmation. Repeating it with a different guest is a conflict.
+- **Delivery is simulated.** The email and SMS implementations of `DeliveryChannel` use the same local webhook. Both are assumed to call the ACK endpoint with the delivery ID after receiving and storing the code. No real email or SMS is sent.
+- **A reservation ID identifies one booking.** Repeating it with the same email, phone and effective channel is a safe retry and does not send a new confirmation. Repeating it with different contact details or channel is a conflict.
 - **Codes are case-insensitive.** They are stored in uppercase, and `GET /:code` accepts either case.
 - **One server process owns the booking file.** Uniqueness checks rely on that single writer.
 
@@ -38,7 +38,7 @@ Left out of scope:
 - **Authentication and rate limiting.** Without them, a caller who knows or guesses a reservation ID can use the 200 and 409 responses to test which guest contact it belongs to. Confirmation codes can also be guessed through `GET /:code`.
 - **Multiple server instances.** This would need shared storage with conditional writes.
 - **Group commit and backpressure.** I have no measured load that justifies the added complexity.
-- **A real delivery channel and a UI.** The brief asks for a simulated channel and makes the UI optional.
+- **Real delivery providers and a UI.** Email and SMS are simulated.
 
 See [Limits and production considerations](#limits-and-production-considerations) for the production approach.
 
@@ -80,11 +80,22 @@ Use the five-character `confirmationCode` from the inbox in `GET /:code` on port
 
 | Request | Behavior |
 | --- | --- |
-| `POST /bookings` | Returns only `reservationId` on success. A new booking returns 201 after persistence. Repeating the ID with the same guest returns 200, or 409 for a different guest. Invalid input returns 400. A failed write or ten code collisions returns 503. |
-| `GET /:code` | Accepts five ASCII letters or digits, case-insensitively. Returns 200 with `reservationId`, `guest`, `confirmationCode` and `createdAt`. Invalid format returns 400 and an unknown code returns 404. |
+| `POST /bookings` | Returns only `reservationId` on success. A new booking returns 201 after persistence. Repeating the ID with the same email, phone and effective channel returns 200, or 409 if any differ. Invalid input returns 400. A failed write or ten code collisions returns 503. |
+| `PATCH /bookings/:reservationId` | Updates contact details and returns 200 with the reservation ID and effective channel. Invalid changes return 400, unknown bookings 404 and failed writes 503. |
+| `GET /:code` | Accepts five ASCII letters or digits, case-insensitively. Returns 200 with `reservationId`, `guest`, `phone` and `channel` (contact fields may be absent), `confirmationCode` and `createdAt`. Invalid format returns 400 and an unknown code returns 404. |
 | `POST /deliveries/:deliveryId/ack` | Returns 204 after persistence or immediately for an already acknowledged delivery. An unknown ID returns 404 and a failed write returns 503. |
 
 The reservation ID must be a string with at least one non-whitespace character and at most 100 characters. The guest is an email address validated using Fastify's email format. Type coercion is disabled. IDs and email addresses are compared exactly as received.
+
+Provide `guest` (email), `phone`, or both. An explicit `channel` must name a supplied contact (`"guest"` or `"phone"`), otherwise the API returns 400. On creation without `channel`, the server prefers `phone` and falls back to `guest`. For example, `{"reservationId":"R124","guest":"ana@example.com","phone":"+5491112345678","channel":"phone"}`. Phone strings are compared exactly, including formatting.
+
+### Updating contacts
+
+Send any nonempty subset of `guest`, `phone` and `channel`. Omitted contacts and valid explicit preferences stay unchanged. Without an explicit preference, adding a phone switches delivery to it and reports `phone_added`. An empty string removes a contact. The merged booking must retain at least one contact and any explicitly requested channel must have a matching contact. Invalid updates leave the booking unchanged.
+
+If the current channel loses its contact and no channel was requested, the server switches to the remaining contact. For example, sending `{"phone":""}` to a booking using phone with an email on file returns `{"reservationId":"R124","channel":"guest","channelChange":{"from":"phone","to":"guest","reason":"contact_removed"}}`. Only automatic switches include `channelChange`.
+
+Each booking starts at internal version 1, including older records without a version. A PATCH increments it once only when the email, phone or effective channel changes. Making an automatic choice explicit preserves the version if the destination stays the same. Both endpoints reject client-supplied versions. One retry job per delivery ID survives contact changes. POST retries and ACKs preserve it. Before each send the worker checks the batch version against the committed in-memory record, uses the latest contacts and skips acknowledged deliveries. Updates keep the delivery ID and do not recall in-flight messages or resend acknowledged confirmations. This local demo has no authentication. Protect this endpoint before deployment to prevent unauthorized redirects.
 
 ### Server probes
 

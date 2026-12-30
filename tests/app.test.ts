@@ -45,6 +45,9 @@ test("creation, replay and conflict expose only the reservation ID", async () =>
 });
 
 test.each([
+  { reservationId: "R1", phone: "123456", channel: "guest" },
+  { ...payload, version: 99 }, { ...payload, channel: "sms" }, { ...payload, channel: "phone" },
+  { ...payload, phone: 123 }, { ...payload, phone: "abc" }, { ...payload, phone: "" },
   {}, { guest: payload.guest }, { reservationId: "R1" },
   { ...payload, guest: "invalid" }, { ...payload, guest: 123 },
   { ...payload, reservationId: 123 }, { ...payload, reservationId: "" },
@@ -167,4 +170,86 @@ test("only probes are available during recovery and activation enables bookings"
   } finally {
     await starting.close();
   }
+});
+
+test("compares the phone and effective channel on retries", async () => {
+  const body = { ...payload, phone: "+5491112345678" };
+  expect((await post(body)).statusCode).toBe(201);
+  expect((await post({ ...body, channel: "phone" })).statusCode).toBe(200);
+  expect((await post({ ...body, channel: "guest" })).statusCode).toBe(409);
+  expect((await post({ ...body, phone: "123456" })).statusCode).toBe(409);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+function patch(changes: object) {
+  return app.inject({ method: "PATCH", url: "/bookings/R123", payload: changes });
+}
+
+const phone = "+5491112345678";
+
+test.each([
+  [{ phone }, { phone: "" }],
+  [{ guest: payload.guest }, { guest: "" }],
+  [{ guest: payload.guest, phone }, { guest: "", phone: "" }],
+])("cannot remove the last contact from %j", async (contact, changes) => {
+  await post({ reservationId: payload.reservationId, ...contact });
+  const response = await patch(changes);
+  expect(response.statusCode).toBe(400);
+  expect(response.json().error).toContain("Keep at least one of guest or phone");
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(store.pending()[0]).toMatchObject(contact);
+});
+
+test("reports automatic channel changes and preserves the pending delivery", async () => {
+  await post({ ...payload, phone });
+  const original = store.pending()[0];
+  const response = await patch({ phone: "" });
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toEqual({
+    reservationId: payload.reservationId, channel: "guest",
+    channelChange: { from: "phone", to: "guest", reason: "contact_removed" },
+  });
+  expect(store.pending()[0]).toEqual({ ...original, version: 2, phone: undefined, channel: undefined });
+  expect((await patch({ phone })).json().channelChange).toEqual({
+    from: "guest", to: "phone", reason: "phone_added",
+  });
+  await patch({ channel: "guest" });
+  expect((await patch({ guest: "" })).json().channelChange).toEqual({
+    from: "guest", to: "phone", reason: "contact_removed",
+  });
+});
+
+test("merges a contact replacement and validates explicit channel against stored data", async () => {
+  expect((await patch({ phone })).statusCode).toBe(404);
+  await post(payload);
+  expect((await patch({ phone, guest: "" })).statusCode).toBe(200);
+  expect((await patch({ guest: payload.guest, channel: "guest" })).statusCode).toBe(200);
+  expect((await patch({ channel: "phone" })).json()).toEqual({ reservationId: "R123", channel: "phone" });
+  expect(store.pending()[0]).toMatchObject({ ...payload, phone, channel: "phone" });
+});
+
+test.each([{}, { version: 7 }, { guest: "bad" }, { phone: "abc" }, { phone: null }, { channel: "sms" },
+  { channel: "phone" }, { channel: "guest", guest: "", phone }, { reservationId: "R2" },
+])("rejects invalid patch %j before writing", async changes => {
+  await post(payload);
+  expect((await patch(changes)).statusCode).toBe(400);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+test("failed contact writes leave the original booking visible", async () => {
+  await post(payload);
+  write.mockRejectedValueOnce(new Error("Disk full"));
+  expect((await patch({ phone })).statusCode).toBe(503);
+  expect(store.pending()[0].phone).toBeUndefined();
+});
+
+test("unchanged contacts keep their version and an explicit email preference survives adding a phone", async () => {
+  await post(payload);
+  expect((await patch({ guest: payload.guest })).statusCode).toBe(200);
+  expect(write).toHaveBeenCalledTimes(1);
+  await patch({ channel: "guest" });
+  expect(store.pending()[0].version).toBe(1);
+  expect((await patch({ phone })).json()).toEqual({ reservationId: "R123", channel: "guest" });
+  await patch({ phone, channel: "guest" });
+  expect(store.pending()[0].version).toBe(2);
 });

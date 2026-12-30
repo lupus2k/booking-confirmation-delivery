@@ -1,17 +1,35 @@
 import { config } from "./config.js";
-import type { Booking, openStore } from "./store.js";
+import { effectiveChannel, type Booking, type openStore } from "./store.js";
 
 type Attempt = { attempts: number; nextAt: number; sending: boolean };
 
-/** Send one bounded webhook. Only the separate ACK can confirm delivery. */
-export async function sendWebhook(booking: Booking) {
-  const { delivery, guest, confirmationCode, reservationId } = booking;
+interface DeliveryChannel {
+  send(booking: Booking): Promise<void>;
+}
+
+const email: DeliveryChannel = {
+  send: booking => postWebhook(booking, booking.guest),
+};
+
+const sms: DeliveryChannel = {
+  send: booking => postWebhook(booking, booking.phone),
+};
+
+export function sendWebhook(booking: Booking) {
+  const channel = effectiveChannel(booking) === "phone" ? sms : email;
+  return channel.send(booking);
+}
+
+/** Both simulated channels use the local receiver and its separate ACK. */
+async function postWebhook(booking: Booking, to: string | undefined) {
+  if (!to) throw new Error("Missing delivery recipient");
+  const { delivery, confirmationCode, reservationId } = booking;
   const response = await fetch(config.webhookUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       deliveryId: delivery.id,
-      to: guest,
+      to,
       confirmation: { confirmationCode, reservationId },
     }),
     signal: AbortSignal.timeout(config.timeoutMs),
@@ -43,12 +61,18 @@ export function createWorker(
   /** Reserve a slot before sending and check for a concurrent ACK after completion. */
   async function deliver(booking: Booking, job: Attempt) {
     const id = booking.delivery.id;
+    // Recheck the committed record immediately before dispatching this batch item.
+    const latest = store.byDelivery(id);
+    if (latest?.delivery.status !== "PENDING") {
+      jobs.delete(id);
+      return;
+    }
     job.sending = true;
     if (job.attempts > 0) retries++;
     job.attempts++;
     active++;
     try {
-      await send(booking);
+      await send(latest.version === booking.version ? booking : latest);
     } catch {
       // A failed request follows the same retry schedule as a missing ACK.
     } finally {

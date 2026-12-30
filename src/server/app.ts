@@ -1,16 +1,41 @@
 import { createHistogram } from "node:perf_hooks";
 import Fastify from "fastify";
-import type { openStore } from "./store.js";
+import { effectiveChannel, phonePattern, type Contact, type openStore } from "./store.js";
 
-type BookingRequest = { reservationId: string; guest: string };
+type BookingRequest = Contact & { reservationId: string };
 type Store = Awaited<ReturnType<typeof openStore>>;
 
 const body = {
   type: "object",
-  required: ["reservationId", "guest"],
+  required: ["reservationId"],
+  not: { required: ["version"] },
   properties: {
     reservationId: { type: "string", maxLength: 100, pattern: "\\S" },
     guest: { type: "string", format: "email" },
+    phone: { type: "string", pattern: phonePattern.source },
+    channel: { type: "string", enum: ["guest", "phone"] },
+  },
+  anyOf: [
+    { required: ["guest"], properties: { channel: { const: "guest" } } },
+    { required: ["phone"], properties: { channel: { const: "phone" } } },
+  ],
+};
+
+const patchSchema = {
+  params: {
+    type: "object",
+    required: ["reservationId"],
+    properties: { reservationId: body.properties.reservationId },
+  },
+  body: {
+    type: "object",
+    minProperties: 1,
+    propertyNames: { enum: ["guest", "phone", "channel"] },
+    properties: {
+      guest: { anyOf: [body.properties.guest, { const: "" }] },
+      phone: { anyOf: [body.properties.phone, { const: "" }] },
+      channel: body.properties.channel,
+    },
   },
 };
 
@@ -62,15 +87,27 @@ export function buildApp(store?: Store, worker = { retries: 0 }) {
 
   /** Wait for persistence and expose only the reservation ID to the caller. */
   app.post<{ Body: BookingRequest }>("/bookings", { schema: { body } }, async (request, reply) => {
-    const { reservationId, guest } = request.body;
+    const { reservationId, guest, phone, channel } = request.body;
     try {
-      const result = await store!.create(reservationId, guest);
+      const result = await store!.create(reservationId, guest, { phone, channel });
       if (result === "conflict") return reply.code(409).send({ reservationId });
       return reply.code(result === "created" ? 201 : 200).send({ reservationId });
     } catch {
       return reply.code(503).send({ reservationId });
     }
   });
+
+  app.patch<{ Params: { reservationId: string }; Body: Contact }>(
+    "/bookings/:reservationId", { schema: patchSchema }, async (request, reply) => {
+      const { reservationId } = request.params;
+      try {
+        const { status, ...result } = await store!.updateContact(reservationId, request.body);
+        return reply.code(status).send(result);
+      } catch {
+        return reply.code(503).send({ reservationId });
+      }
+    },
+  );
 
   /** Read a committed booking by code without exposing delivery details. */
   app.get<{ Params: { code: string } }>("/:code", async (request, reply) => {
@@ -80,8 +117,8 @@ export function buildApp(store?: Store, worker = { retries: 0 }) {
     const booking = store!.byCode(code.toUpperCase());
     if (!booking) return reply.code(404).send();
 
-    const { reservationId, guest, confirmationCode, createdAt } = booking;
-    return { reservationId, guest, confirmationCode, createdAt };
+    const { reservationId, guest, phone, channel, confirmationCode, createdAt } = booking;
+    return { reservationId, guest, phone, channel: phone ? effectiveChannel(booking) : channel, confirmationCode, createdAt };
   });
 
   /** Confirm a known delivery once, replying only after the ACK is durable. */

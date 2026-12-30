@@ -61,14 +61,14 @@ async function inbox() {
 }
 
 /** Verify durable acknowledgement and exactly one matching inbox entry. */
-async function deliveredOnce() {
+async function deliveredOnce(to = reservation.guest) {
   await vi.waitFor(async () => {
     expect((await booking()).delivery.status).toBe("ACKED");
   }, wait);
   const saved = await booking();
   expect(await inbox()).toEqual([{
     deliveryId: saved.delivery.id,
-    to: reservation.guest,
+    to,
     confirmation: {
       reservationId: reservation.reservationId,
       confirmationCode: saved.confirmationCode,
@@ -174,5 +174,33 @@ test("a delayed phone recovers from total ACK loss with duplicate ACKs", async (
   }, wait);
   expect((await booking()).delivery.status).toBe("PENDING");
   await post(phoneUrl + "/control", { mode: "online", duplicateAck: true }, 204);
+  await deliveredOnce();
+});
+
+const phone = "+5491112345678";
+test.each([
+  [{ phone }, "phone", phone],
+  [{ phone, channel: "phone" }, "phone", phone],
+  [{ phone, guest: reservation.guest }, "phone", phone],
+  [{ phone, guest: reservation.guest, channel: "guest" }, "guest", reservation.guest],
+] as const)("routes the confirmation for %j", async (contact, channel, to) => {
+  const body = { reservationId: reservation.reservationId, ...contact };
+  await post(serverUrl + "/bookings", body, 201);
+  await deliveredOnce(to);
+  const response = await fetch(serverUrl + "/" + (await booking()).confirmationCode);
+  expect(await response.json()).toMatchObject({ ...body, channel });
+});
+
+test("pending retries use the fallback contact after a PATCH", async () => {
+  await post(phoneUrl + "/control", { mode: "offline" }, 204);
+  await post(serverUrl + "/bookings", { ...reservation, phone }, 201);
+  const response = await fetch(serverUrl + "/bookings/" + reservation.reservationId, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ phone: "" }),
+  });
+  expect(response.status).toBe(200);
+  expect(await booking()).not.toHaveProperty("phone");
+  await post(phoneUrl + "/control", { mode: "online" }, 204);
   await deliveredOnce();
 });

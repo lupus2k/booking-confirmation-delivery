@@ -116,3 +116,33 @@ test("shutdown drains active and queued mutations even after a failed write", as
   expect((await onDisk()).map(b => b.reservationId)).toEqual(["R2", "R3"]);
   expect(await Promise.all([first, second, third])).toEqual(["failed", "created", "created"]);
 });
+
+test("only successful patches advance the persisted booking version", async () => {
+  const store = await openStore(path);
+  await store.create("R1", guest);
+  const [first] = await onDisk();
+  expect(first.version).toBe(1);
+  await store.create("R1", guest);
+  await store.updateContact("R1", { guest: "" });
+  expect(store.byCode(first.confirmationCode)?.version).toBe(1);
+  await Promise.all([
+    store.updateContact("R1", { phone: "123456" }),
+    store.updateContact("R1", { channel: "guest" }),
+  ]);
+  await store.acknowledge(first.delivery.id);
+  const restored = await openStore(path);
+  expect(restored.byDelivery(first.delivery.id)).toMatchObject({ version: 3, channel: "guest" });
+});
+
+test("legacy bookings start at version 1 independently of the snapshot version", async () => {
+  const store = await openStore(path);
+  await store.create("R1", guest);
+  const [{ version, ...legacy }] = await onDisk();
+  await writeFile(path, JSON.stringify({ version: 1, bookings: [legacy] }));
+  const restored = await openStore(path);
+  expect(restored.pending()[0].version).toBe(1);
+  await restored.updateContact("R1", { guest });
+  expect(restored.pending()[0].version).toBe(1);
+  await restored.updateContact("R1", { phone: "123456" });
+  expect((await onDisk())[0].version).toBe(2);
+});

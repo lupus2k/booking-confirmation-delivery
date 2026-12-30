@@ -135,3 +135,54 @@ test.each([[0, 800, 48000], [1, 1200, 60000]])(
     expect(send).toHaveBeenCalledTimes(8);
   },
 );
+
+test("a stale batch sends the latest contact and skips newly acknowledged deliveries", async () => {
+  const worker = createWorker(store, options);
+  await store.create("R1", guest);
+  await store.create("R2", guest);
+  const batch = store.pending();
+  await store.updateContact("R1", { phone: "123456", channel: "phone" });
+  await store.acknowledge(batch[1].delivery.id);
+  vi.spyOn(store, "pending").mockReturnValueOnce(batch);
+  await worker.tick();
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    ...batch[0], version: 2, phone: "123456", channel: "phone",
+  });
+});
+
+test("a contact change during an in-flight attempt keeps one retry loop and redirects its retry", async () => {
+  const worker = createWorker(store, options);
+  await store.create("R1", guest);
+  const [original] = store.pending();
+  let finish!: () => void;
+  send.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+  const running = worker.tick();
+  await store.updateContact("R1", { phone: "123456" });
+  await worker.tick();
+  expect(send).toHaveBeenCalledExactlyOnceWith(original);
+  finish();
+  await running;
+  time = 60000;
+  await Promise.all([worker.tick(), worker.tick()]);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[1][0]).toMatchObject({
+    version: 2, phone: "123456", delivery: original.delivery,
+  });
+});
+
+test("a late ACK for the original recipient stops delivery after a contact change", async () => {
+  const worker = createWorker(store, options);
+  await store.create("R1", guest);
+  await worker.tick();
+  const [original] = send.mock.calls[0];
+  await store.updateContact("R1", { guest: "", phone: "123456" });
+  expect(await store.acknowledge(original.delivery.id)).toBe(true);
+  time = 60000;
+  await worker.tick();
+  expect(send).toHaveBeenCalledTimes(1);
+  const restored = await openStore(path);
+  expect(restored.pending()).toEqual([]);
+  expect(restored.byDelivery(original.delivery.id)).toMatchObject({
+    version: 2, phone: "123456", delivery: { status: "ACKED" },
+  });
+});
